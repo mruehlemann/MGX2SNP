@@ -1,0 +1,29 @@
+# ── SGB manifest ──────────────────────────────────────────────────────────────
+# TSV with one row per SGB to annotate. Required columns:
+#   sgb   SGB identifier (e.g. GIBDr1SGB003536)
+#   gff   path to the Prokka GFF3 for this SGB's representative MAG
+# Optional column:
+#   fna   path to the SGB representative FASTA — defaults to
+#         {references_dir}/{sgb}.fna if omitted
+sgb_table: "config/annotate_sgbs.tsv"
+
+# ── Input: merged BCFs ────────────────────────────────────────────────────────
+# Directory produced by Snakefile_merge; must contain merged/{sgb}.bcf files.
+merge_results_dir: "/path/to/merged_output"
+
+# ── Reference FASTAs fallback ─────────────────────────────────────────────────
+# Used when the 'fna' column is absent from sgb_table.
+# Expects {references_dir}/{sgb}.fna with contigs named GIBDr1SGB######_contig_N.
+references_dir: "references"
+
+# ── Output ────────────────────────────────────────────────────────────────────
+annot_results_dir: "/path/to/annot_output"
+
+# ── SGBs to annotate ──────────────────────────────────────────────────────────
+# null  →  annotate all SGBs listed in sgb_table
+# CLI:  --config annotate_sgbs=GIBDr1SGB000001,GIBDr1SGB000002
+annotate_sgbs: null
+
+# ── Resources ─────────────────────────────────────────────────────────────────
+threads:
+  snpeff: 4

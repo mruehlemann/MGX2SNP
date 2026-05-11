@@ -1,0 +1,27 @@
+executor: slurm
+jobs: 200
+latency-wait: 60
+keep-going: true
+keep-incomplete: true
+rerun-incomplete: true
+default-resources:
+  slurm_partition: base
+  mem_mb: 8000
+  runtime: 120
+
+set-resources:
+  minimap2_map:
+    mem_mb: 16000
+    runtime: 480
+  call_snps:
+    mem_mb: 4000
+    runtime: 60
+  call_snps_sgb:
+    mem_mb: 4000
+    runtime: 120
+  merge_batch:
+    mem_mb: 16000
+    runtime: 120
+  merge_species:
+    mem_mb: 16000
+    runtime: 120

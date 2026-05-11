@@ -1,0 +1,60 @@
+# ── Pre-built manifest (recommended for large cohorts) ────────────────────────
+# Build once with:
+#   python workflow/scripts/build_merge_manifest.py \
+#       --config config/merge_config.yaml \
+#       --output config/merge_manifest.tsv
+# Then set the path here. When present, base_dir / cohorts are ignored.
+# Rebuild after adding new samples or cohorts.
+# manifest: "config/merge_manifest.tsv"
+
+# ── Cohort discovery (used when manifest is not set) ──────────────────────────
+# Set base_dir to the folder that contains one subdirectory per cohort.
+# Each cohort subdirectory must contain a file named:
+#   {cohort_name}_mgx2snp_samples.tsv
+# Example layout:
+#   /path/to/mgx2snp_out/
+#     KINDRED/
+#       KINDRED_mgx2snp_samples.tsv
+#       calls/
+#     METAHIT/
+#       METAHIT_mgx2snp_samples.tsv
+#       calls/
+
+base_dir: "/path/to/mgx2snp_out"
+
+# Optionally add or override specific cohorts (same keys as auto-discovery).
+# cohorts:
+#   MyCohort:
+#     results_dir: "/some/other/path"
+#     samples:     "/some/other/samples.tsv"
+
+# ── Merge output ──────────────────────────────────────────────────────────────
+merge_results_dir: "/path/to/merged_output"
+scratch_dir: "tmp"
+
+# ── SGB prevalence filter ─────────────────────────────────────────────────────
+# SGBs present in fewer samples than this across all loaded cohorts are excluded
+# from the merge entirely. Aligns with the min_samples bcftools filter below.
+min_sgb_samples: 100
+
+# ── SGBs to merge ─────────────────────────────────────────────────────────────
+# null  →  merge all SGBs present in any cohort above calling_threshold
+# list  →  merge only the listed SGBs
+# CLI:  --config merge_sgbs=GIBDr1SGB000001,GIBDr1SGB000002
+merge_sgbs: null
+
+# ── Thresholds (must match values used during calling) ────────────────────────
+calling_threshold: 0.25
+
+# ── Population-level filters ──────────────────────────────────────────────────
+min_maf:            0.05
+min_mac:            25
+min_samples:        100   # min non-missing samples per site
+max_missing:        0.2
+max_sample_missing: 0.5   # remove samples with >50% missing sites for this species
+
+# ── Resources ─────────────────────────────────────────────────────────────────
+merge_batch_size: 200
+
+threads:
+  merging: 4

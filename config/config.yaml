@@ -1,0 +1,40 @@
+# ── Input paths ───────────────────────────────────────────────────────────────
+samples: "config/samples.tsv"   # TSV: columns sample, R1, R2, sylph
+references_dir: "references"    # one GIBDr1SGB######.fna per species
+scratch_dir: "tmp"
+results_dir: "/work_ikmb/ikmb_repository/shared/microbiome/processed_datasets/collections/GLOBALIBDr1/mgx2snp_out"
+
+
+# ── Species inclusion ─────────────────────────────────────────────────────────
+# Species above mapping_threshold are added to the per-sample reference to
+# prevent reads from low-abundance species mismapping to dominant genomes.
+# SNP calling is only performed for species above calling_threshold.
+mapping_threshold: 0.1
+calling_threshold: 0.25
+
+# ── Per-site / per-read quality filters ───────────────────────────────────────
+min_mapq: 20          # minimum mapping quality (passed to bcftools mpileup)
+min_base_quality: 20  # minimum base quality   (passed to bcftools mpileup)
+min_depth: 5          # minimum read depth to retain a called variant
+min_qual: 20          # minimum QUAL score to retain a called variant
+max_depth: 500        # cap per-sample depth in bcftools mpileup (-d); avoids slow pileups
+coverage_merge_gap: 5 # merge coverage intervals within this many bases (closes deletion gaps)
+
+# ── Population-level filters (applied at merge) ───────────────────────────────
+max_missing: 0.2      # drop sites missing in > this fraction of samples
+min_maf: 0.05         # drop sites with minor allele frequency below this
+min_mac: 25           # drop sites with minor allele count below this
+min_samples: 100      # drop sites with fewer non-missing samples than this
+
+# ── Resource allocation ───────────────────────────────────────────────────────
+threads:
+  mapping: 8
+  calling: 2
+  merging: 4
+
+# ── Merge batching ────────────────────────────────────────────────────────────
+# Samples are merged in batches to avoid hitting OS file-descriptor limits
+# (default ~1024) and ARG_MAX when running bcftools merge at scale.
+# Each batch of this many samples is merged first; batch results are then
+# merged into the final per-species BCF.
+merge_batch_size: 200

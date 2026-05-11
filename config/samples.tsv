@@ -1,0 +1,4 @@
+sample	R1	R2	sylph
+# One row per sample. Paths can be absolute or relative to the working directory.
+# Example:
+# ERR123456	/data/reads/ERR123456_1.fastq.gz	/data/reads/ERR123456_2.fastq.gz	/data/sylph/ERR123456.tsv

@@ -1,0 +1,276 @@
+import os
+import sys
+import pandas as pd
+from pathlib import Path
+
+configfile: "config/merge_config.yaml"
+
+MERGE_RESULTS = config["merge_results_dir"].rstrip("/")
+SCRATCH       = config.get("scratch_dir", "tmp")
+MERGE_BATCH   = config.get("merge_batch_size", 200)
+CALLING_THR   = config.get("calling_threshold", 1.0)
+
+# ── Sample × SGB mapping ──────────────────────────────────────────────────────
+# Fast path: pre-built manifest TSV (sample / sgb / bcf / bed).
+# Build it once with:
+#   python workflow/scripts/build_merge_manifest.py \
+#       --config config/merge_config.yaml \
+#       --output config/merge_manifest.tsv
+# Then set  manifest: config/merge_manifest.tsv  in merge_config.yaml.
+#
+# Slow path (default): discover cohorts from base_dir and parse all sylph
+# profiles at startup — necessary for the first run or after adding samples.
+
+if "manifest" in config:
+    _mdf = pd.read_csv(config["manifest"], sep="\t")
+    _n_before = len(_mdf)
+    _missing_mask = ~(_mdf["bcf"].map(os.path.exists) & _mdf["bed"].map(os.path.exists))
+    if _missing_mask.any():
+        _n_bad = _missing_mask.sum()
+        print(f"WARNING: {_n_bad} manifest rows have missing BCF or BED on disk — dropped.",
+              file=sys.stderr)
+        _mdf = _mdf[~_missing_mask]
+    SAMPLE_SGBS = _mdf.groupby("sample")["sgb"].apply(list).to_dict()
+    _BCF = {(r.sample, r.sgb): r.bcf for r in _mdf.itertuples(index=False)}
+    _BED = {(r.sample, r.sgb): r.bed for r in _mdf.itertuples(index=False)}
+    print(f"Loaded manifest: {_mdf['sample'].nunique()} samples, "
+          f"{_mdf['sgb'].nunique()} SGBs ({len(_mdf):,} / {_n_before:,} rows kept).",
+          file=sys.stderr)
+
+else:
+    # ── Discover cohorts ──────────────────────────────────────────────────────
+    def _discover_cohorts(base_dir):
+        found = {}
+        for d in sorted(Path(base_dir).iterdir()):
+            if not d.is_dir():
+                continue
+            tsv = d / f"{d.name}_mgx2snp_samples.tsv"
+            if tsv.exists():
+                found[d.name] = {"results_dir": str(d), "samples": str(tsv)}
+        return found
+
+    _cohorts = {}
+    if "base_dir" in config:
+        _cohorts.update(_discover_cohorts(config["base_dir"]))
+    if "cohorts" in config:
+        _cohorts.update(config["cohorts"])
+
+    if not _cohorts:
+        raise ValueError("No cohorts found. Set base_dir or cohorts in merge_config.yaml.")
+
+    _inc = config.get("include_cohorts", None)
+    if _inc is not None:
+        _inc = _inc.split(",") if isinstance(_inc, str) else list(_inc)
+        _missing = set(_inc) - set(_cohorts)
+        if _missing:
+            raise ValueError(f"include_cohorts references unknown cohorts: {_missing}")
+        _cohorts = {k: v for k, v in _cohorts.items() if k in _inc}
+
+    # ── Load manifests + sylph profiles ──────────────────────────────────────
+    SAMPLE_SGBS    = {}
+    SAMPLE_RESULTS = {}
+
+    for cohort, ccfg in _cohorts.items():
+        results_dir = ccfg["results_dir"].rstrip("/")
+        df = pd.read_csv(ccfg["samples"], sep="\t", index_col="sample")
+        for sample, row in df.iterrows():
+            if sample in SAMPLE_SGBS:
+                raise ValueError(
+                    f"Duplicate sample '{sample}' found in cohort '{cohort}' "
+                    f"(already registered under '{SAMPLE_RESULTS[sample]}')"
+                )
+            sdf = pd.read_csv(
+                row["sylph"], sep="\t",
+                usecols=["Genome_file", "Taxonomic_abundance"],
+            )
+            SAMPLE_SGBS[sample] = [
+                Path(g).stem
+                for g, a in zip(sdf["Genome_file"], sdf["Taxonomic_abundance"])
+                if a >= CALLING_THR
+            ]
+            SAMPLE_RESULTS[sample] = results_dir
+
+    # ── Filter to BCFs that exist on disk ────────────────────────────────────
+    _n_missing = 0
+    for sample in list(SAMPLE_SGBS.keys()):
+        present = [sgb for sgb in SAMPLE_SGBS[sample]
+                   if os.path.exists(f"{SAMPLE_RESULTS[sample]}/calls/{sample}/{sgb}.bcf")]
+        _n_missing += len(SAMPLE_SGBS[sample]) - len(present)
+        if present:
+            SAMPLE_SGBS[sample] = present
+        else:
+            del SAMPLE_SGBS[sample], SAMPLE_RESULTS[sample]
+    if _n_missing:
+        print(f"WARNING: {_n_missing} sample×SGB BCF(s) missing on disk — skipped.")
+
+    _BCF = {}   # paths constructed on-the-fly via _sample_bcf()
+    _BED = {}
+
+# ── SGBs to merge ─────────────────────────────────────────────────────────────
+# Default: all SGBs present in at least min_sgb_samples samples across all
+# loaded cohorts. Override via config (YAML list) or --config merge_sgbs=...
+
+from collections import Counter
+_MIN_SGB = config.get("min_sgb_samples", 100)
+_sgb_counts = Counter(sgb for sgbs in SAMPLE_SGBS.values() for sgb in sgbs)
+_all_sgbs = sorted(sgb for sgb, n in _sgb_counts.items() if n >= _MIN_SGB)
+
+_cfg_sgbs = config.get("merge_sgbs", None)
+if _cfg_sgbs is None:
+    MERGE_SGBS = _all_sgbs
+else:
+    requested = sorted(_cfg_sgbs.split(",")) if isinstance(_cfg_sgbs, str) else sorted(_cfg_sgbs)
+    absent = sorted(set(requested) - set(_all_sgbs))
+    if absent:
+        raise ValueError(
+            f"merge_sgbs contains SGBs not found in any loaded cohort "
+            f"(above calling_threshold={CALLING_THR}): {absent}"
+        )
+    MERGE_SGBS = requested
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _sgb_samples(sgb):
+    """All samples (across all cohorts) that have this SGBabove calling threshold."""
+    return sorted(s for s, sgbs in SAMPLE_SGBS.items() if sgb in sgbs)
+
+def _sample_bcf(sample, sgb):
+    if (sample, sgb) in _BCF:
+        return _BCF[(sample, sgb)]
+    return f"{SAMPLE_RESULTS[sample]}/calls/{sample}/{sgb}.bcf"
+
+def _sample_bed(sample, sgb):
+    if (sample, sgb) in _BED:
+        return _BED[(sample, sgb)]
+    return f"{SAMPLE_RESULTS[sample]}/calls/{sample}/{sgb}.bed.gz"
+
+def batch_input_bcfs(wildcards):
+    samples = _sgb_samples(wildcards.sgb)
+    chunks  = [samples[i:i + MERGE_BATCH] for i in range(0, len(samples), MERGE_BATCH)]
+    return [_sample_bcf(s, wildcards.sgb) for s in chunks[int(wildcards.batch)]]
+
+def batch_bcfs_for_sgb(wildcards):
+    n = len(range(0, len(_sgb_samples(wildcards.sgb)), MERGE_BATCH))
+    return expand(
+        SCRATCH + "/merged_batches/{sgb}.b{batch}.bcf",
+        sgb=wildcards.sgb,
+        batch=range(n),
+    )
+
+def batch_csis_for_sgb(wildcards):
+    n = len(range(0, len(_sgb_samples(wildcards.sgb)), MERGE_BATCH))
+    return expand(
+        SCRATCH + "/merged_batches/{sgb}.b{batch}.bcf.csi",
+        sgb=wildcards.sgb,
+        batch=range(n),
+    )
+
+def sgb_beds(wildcards):
+    return [_sample_bed(s, wildcards.sgb) for s in _sgb_samples(wildcards.sgb)]
+
+
+# ── Rules ─────────────────────────────────────────────────────────────────────
+
+rule all:
+    input:
+        expand(MERGE_RESULTS + "/merged/{sgb}.bcf.csi", sgb=MERGE_SGBS)
+
+
+# Preview which SGBs will be merged and how many samples each has.
+# Runs locally without submitting any jobs:
+#   snakemake --snakefile workflow/Snakefile_merge list_sgbs
+localrules: list_sgbs
+rule list_sgbs:
+    run:
+        print(f"\n{len(MERGE_SGBS)} SGBs to merge "
+              f"(min_sgb_samples >= {_MIN_SGB}, calling_threshold >= {CALLING_THR}):\n")
+        for sgb in MERGE_SGBS:
+            print(f"  {sgb}  n={len(_sgb_samples(sgb))}")
+        print()
+
+
+# Level 1: merge up to MERGE_BATCH samples per batch BCF (temp)
+rule merge_batch:
+    input:
+        batch_input_bcfs,
+    output:
+        bcf=temp(SCRATCH + "/merged_batches/{sgb}.b{batch}.bcf"),
+        csi=temp(SCRATCH + "/merged_batches/{sgb}.b{batch}.bcf.csi"),
+    wildcard_constraints:
+        batch=r"\d+",
+    threads: config["threads"]["merging"]
+    shell:
+        "printf '%s\\n' {input} > {output.bcf}.fofn "
+        "&& if [ $(wc -l < {output.bcf}.fofn) -eq 1 ]; then "
+        "     bcftools view -O b -o {output.bcf} $(cat {output.bcf}.fofn); "
+        "   else "
+        "     bcftools merge --missing-to-ref --threads {threads} "
+        "       -O b -o {output.bcf} -l {output.bcf}.fofn; "
+        "   fi "
+        "&& rm {output.bcf}.fofn "
+        "&& bcftools index {output.bcf}"
+
+
+# Level 2: merge all batch BCFs → final per-species BCF, apply coverage mask,
+# filter on MAF and missingness.
+rule merge_species:
+    input:
+        batches=batch_bcfs_for_sgb,
+        csis=batch_csis_for_sgb,
+        beds=sgb_beds,
+    output:
+        bcf=MERGE_RESULTS + "/merged/{sgb}.bcf",
+        csi=MERGE_RESULTS + "/merged/{sgb}.bcf.csi",
+        stats=MERGE_RESULTS + "/merged/{sgb}.stats.txt",
+    threads: config["threads"]["merging"]
+    params:
+        maf=config["min_maf"],
+        mac=config["min_mac"],
+        miss=config["max_missing"],
+        min_samples=config["min_samples"],
+        max_sample_miss=config["max_sample_missing"],
+        script="workflow/scripts/apply_coverage_mask.py",
+        beds_arg=lambda wc, input: " ".join(
+            f"{s}:{b}"
+            for s, b in zip(_sgb_samples(wc.sgb), input.beds)
+        ),
+    shell:
+        # Merge batches + apply coverage mask → pre-filter BCF (needs disk for two-pass)
+        "printf '%s\\n' {input.batches} > {output.bcf}.fofn "
+        "&& if [ $(wc -l < {output.bcf}.fofn) -eq 1 ]; then "
+        "     bcftools view -O u $(cat {output.bcf}.fofn); "
+        "   else "
+        "     bcftools merge --missing-to-ref --threads {threads} "
+        "       -O u -l {output.bcf}.fofn; "
+        "   fi "
+        "| python {params.script} --beds {params.beds_arg} "
+        "| bcftools view -O b -o {output.bcf}.pre.bcf "
+        # Per-sample missingness filter
+        # PSC columns: [3]=sample [13]=nMissing [15]=nHapRef [16]=nHapAlt
+        "&& bcftools stats -s - {output.bcf}.pre.bcf "
+        "   | awk -v max={params.max_sample_miss} "
+        "     '/^PSC/{{ total=$12+$13+$14; "
+        "               if (total>0 && $14/total<=max) print $3 }}' "
+        "   > {output.bcf}.keep.txt "
+        "&& bcftools view -S {output.bcf}.keep.txt {output.bcf}.pre.bcf "
+        "| bcftools filter "
+        "  -e 'MAF < {params.maf} || MAC < {params.mac} "
+        "      || F_MISSING > {params.miss} "
+        "      || N_SAMPLES - N_MISSING < {params.min_samples}' "
+        "  -O b -o {output.bcf}.tmp.bcf "
+        # Prune ##contig header lines to only the contigs present in this BCF
+        "&& bcftools view -h {output.bcf}.tmp.bcf > {output.bcf}.header.txt "
+        "&& bcftools query -f '%CHROM\\n' {output.bcf}.tmp.bcf "
+        "   | sort -u > {output.bcf}.contigs.txt "
+        "&& awk '"
+        "BEGIN {{ while ((getline < \"{output.bcf}.contigs.txt\") > 0) keep[$1]=1 }} "
+        "/^##contig=/ {{ if (match($0, /ID=([^,>]+)/, a) && (a[1] in keep)) print; next }} "
+        "{{ print }}' {output.bcf}.header.txt > {output.bcf}.header.pruned.txt "
+        "&& bcftools reheader -h {output.bcf}.header.pruned.txt "
+        "   -o {output.bcf} {output.bcf}.tmp.bcf "
+        "&& bcftools index {output.bcf} "
+        "&& bcftools stats -s - {output.bcf} > {output.stats} "
+        "&& rm {output.bcf}.fofn {output.bcf}.pre.bcf {output.bcf}.keep.txt "
+        "   {output.bcf}.tmp.bcf {output.bcf}.header.txt "
+        "   {output.bcf}.contigs.txt {output.bcf}.header.pruned.txt"

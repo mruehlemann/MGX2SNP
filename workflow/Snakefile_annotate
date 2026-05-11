@@ -1,0 +1,133 @@
+import os
+import pandas as pd
+
+configfile: "config/annotate_config.yaml"
+
+MERGE_RESULTS   = config["merge_results_dir"].rstrip("/")
+REFS_DIR        = config["references_dir"].rstrip("/")
+ANNOT           = config["annot_results_dir"].rstrip("/")
+
+# ── Load SGB manifest ─────────────────────────────────────────────────────────
+# TSV with columns: sgb, gff, [fna]
+# fna is optional — defaults to {references_dir}/{sgb}.fna
+
+_df = pd.read_csv(config["sgb_table"], sep="\t", dtype=str).set_index("sgb")
+
+if "gff" not in _df.columns:
+    raise ValueError(f"sgb_table must contain a 'gff' column: {config['sgb_table']}")
+
+SGB_GFF = _df["gff"].to_dict()
+SGB_FNA = (
+    _df["fna"].to_dict()
+    if "fna" in _df.columns
+    else {sgb: f"{REFS_DIR}/{sgb}.fna" for sgb in _df.index}
+)
+
+# ── Optional subset via CLI: --config annotate_sgbs=SGB1,SGB2 ────────────────
+_cfg_sgbs = config.get("annotate_sgbs", None)
+if _cfg_sgbs is None:
+    ANNOT_SGBS = sorted(_df.index)
+else:
+    requested = _cfg_sgbs.split(",") if isinstance(_cfg_sgbs, str) else list(_cfg_sgbs)
+    absent = sorted(set(requested) - set(_df.index))
+    if absent:
+        raise ValueError(
+            f"annotate_sgbs references SGBs not in sgb_table: {absent}"
+        )
+    ANNOT_SGBS = sorted(requested)
+
+# Verify merged BCFs exist for all requested SGBs
+_missing_bcf = [
+    sgb for sgb in ANNOT_SGBS
+    if not os.path.exists(f"{MERGE_RESULTS}/merged/{sgb}.bcf")
+]
+if _missing_bcf:
+    raise ValueError(
+        f"{len(_missing_bcf)} SGBs have no merged BCF in {MERGE_RESULTS}/merged/: "
+        f"{_missing_bcf[:5]}{'...' if len(_missing_bcf) > 5 else ''}"
+    )
+
+
+# ── Rules ─────────────────────────────────────────────────────────────────────
+
+rule all:
+    input:
+        expand(ANNOT + "/annotated/{sgb}.ann.bcf.csi", sgb=ANNOT_SGBS),
+
+
+# Preview which SGBs will be annotated.
+# Runs locally without submitting any jobs:
+#   snakemake --snakefile workflow/Snakefile_annotate list_sgbs
+localrules: list_sgbs
+rule list_sgbs:
+    run:
+        print(f"\n{len(ANNOT_SGBS)} SGBs to annotate:\n")
+        for sgb in ANNOT_SGBS:
+            print(f"  {sgb}  gff={SGB_GFF[sgb]}  fna={SGB_FNA[sgb]}")
+        print()
+
+
+# Step 1: rewrite GFF3 column-1 seqids from orig MAG names to SGB contig names.
+# Mapping is order-based: the i-th unique seqid in the GFF is paired with the
+# i-th sequence in the SGB FASTA.
+rule remap_gff:
+    input:
+        gff = lambda wc: SGB_GFF[wc.sgb],
+        fna = lambda wc: SGB_FNA[wc.sgb],
+    output:
+        gff = ANNOT + "/remapped_gff/{sgb}.gff",
+    shell:
+        "python workflow/scripts/remap_gff.py "
+        "  --gff {input.gff} --sgb-fasta {input.fna} -o {output.gff}"
+
+
+# Step 2: build a snpEff database for this SGB using the SGB reference FASTA
+# and the remapped GFF3.
+#
+# Each database lives in its own subdirectory so parallel builds don't interfere:
+#   {ANNOT}/snpeff_dbs/{sgb}/data/{sgb}/sequences.fa
+#   {ANNOT}/snpeff_dbs/{sgb}/data/{sgb}/genes.gff
+#   {ANNOT}/snpeff_dbs/{sgb}/snpEff.config
+rule build_snpeff_db:
+    input:
+        fna  = lambda wc: SGB_FNA[wc.sgb],
+        gff  = ANNOT + "/remapped_gff/{sgb}.gff",
+    output:
+        done = ANNOT + "/snpeff_dbs/{sgb}/.done",
+    params:
+        datadir = ANNOT + "/snpeff_dbs/{sgb}/data",
+        cfg     = ANNOT + "/snpeff_dbs/{sgb}/snpEff.config",
+    threads: config["threads"]["snpeff"]
+    shell:
+        "mkdir -p {params.datadir}/{wildcards.sgb} "
+        "&& ln -sf $(realpath {input.fna}) {params.datadir}/{wildcards.sgb}/sequences.fa "
+        "&& cp {input.gff} {params.datadir}/{wildcards.sgb}/genes.gff "
+        "&& printf '{wildcards.sgb}.genome : {wildcards.sgb}\\n' > {params.cfg} "
+        "&& snpEff build -gff3 -v -noCheckCds -noCheckProtein "
+        "     -dataDir $(realpath {params.datadir}) "
+        "     -config  $(realpath {params.cfg}) "
+        "     {wildcards.sgb} "
+        "&& touch {output.done}"
+
+
+# Step 3: annotate the merged population BCF with snpEff
+rule annotate_snps:
+    input:
+        bcf  = MERGE_RESULTS + "/merged/{sgb}.bcf",
+        done = ANNOT + "/snpeff_dbs/{sgb}/.done",
+    output:
+        bcf  = ANNOT + "/annotated/{sgb}.ann.bcf",
+        csi  = ANNOT + "/annotated/{sgb}.ann.bcf.csi",
+    params:
+        datadir = ANNOT + "/snpeff_dbs/{sgb}/data",
+        cfg     = ANNOT + "/snpeff_dbs/{sgb}/snpEff.config",
+    threads: config["threads"]["snpeff"]
+    shell:
+        "bcftools view {input.bcf} "
+        "| snpEff ann -noLog -noStats -no-downstream -no-upstream -no-utr "
+        "    -dataDir $(realpath {params.datadir}) "
+        "    -config  $(realpath {params.cfg}) "
+        "    {wildcards.sgb} "
+        "| bcftools view -O b -o {output.bcf} "
+        "&& bcftools index {output.bcf}"
+

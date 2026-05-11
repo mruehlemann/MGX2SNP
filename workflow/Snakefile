@@ -1,0 +1,564 @@
+import re as _re
+import pandas as pd
+from pathlib import Path
+
+configfile: "config/config.yaml"
+
+# ── Manifest: load all sylph profiles at DAG-construction time ─────────────────
+# Sylph profiles must already exist (they are pipeline inputs, not outputs).
+# Reading them upfront avoids checkpoints and keeps the DAG fully static.
+
+samples_df = pd.read_csv(config["samples"], sep="\t", index_col="sample")
+
+def _build_manifest(threshold):
+    """Return DataFrame[sample, sgb] for species above the abundance threshold."""
+    frames = []
+    for sample, row in samples_df.iterrows():
+        df = pd.read_csv(row["sylph"], sep="\t", usecols=["Genome_file", "Taxonomic_abundance"])
+        df["sample"] = sample
+        frames.append(df)
+    m = pd.concat(frames, ignore_index=True)
+    m["sgb"] = m["Genome_file"].map(lambda x: Path(x).stem)
+    return m[m["Taxonomic_abundance"] >= threshold][["sample", "sgb"]]
+
+# Species above mapping_threshold go into the per-sample reference (prevents
+# mismapping). Species above calling_threshold get SNPs called.
+manifest_map  = _build_manifest(config["mapping_threshold"])
+manifest_call = _build_manifest(config["calling_threshold"])
+
+# {sample: [sgb, ...]} for each purpose
+SAMPLE_SPECIES_MAP  = manifest_map.groupby("sample")["sgb"].apply(list).to_dict()
+SAMPLE_SPECIES_CALL = manifest_call.groupby("sample")["sgb"].apply(list).to_dict()
+# all species with SNP calling across any sample
+ALL_SGBS = sorted(manifest_call["sgb"].unique())
+
+# ── Split-sample routing ───────────────────────────────────────────────────────
+# Samples listed in split_samples are run as one SLURM job per SGB instead of
+# one job per sample.  All other samples use call_snps_sample (loop over SGBs).
+# CLI:  --config split_samples=ERR123456,ERR789012
+
+SPLIT_SAMPLES = set()
+_split_cfg = config.get("split_samples", None)
+if _split_cfg is not None:
+    if str(_split_cfg).strip().lower() == "all":
+        SPLIT_SAMPLES = set(samples_df.index)
+    else:
+        SPLIT_SAMPLES = set(
+            _split_cfg.split(",") if isinstance(_split_cfg, str) else _split_cfg
+        )
+
+def _sample_re(sample_set):
+    if not sample_set:
+        return "__NOMATCH__"
+    return "(?:" + "|".join(_re.escape(s) for s in sorted(sample_set)) + ")"
+
+_NORMAL_SAMPLE_RE = _sample_re(set(samples_df.index) - SPLIT_SAMPLES)
+_SPLIT_SAMPLE_RE  = _sample_re(SPLIT_SAMPLES)
+
+
+# ── Input helpers ──────────────────────────────────────────────────────────────
+
+def get_r1(wildcards):
+    return samples_df.loc[wildcards.sample, "R1"]
+
+def get_r2(wildcards):
+    r2 = samples_df.loc[wildcards.sample, "R2"]
+    if pd.isna(r2) or str(r2).strip().upper() == "NA":
+        return []
+    return r2
+
+def species_refs(wildcards):
+    """FASTA paths for all mapping-threshold species in this sample."""
+    refs_dir = config["references_dir"]
+    return [f"{refs_dir}/{sgb}.fna" for sgb in SAMPLE_SPECIES_MAP[wildcards.sample]]
+
+SCRATCH = config.get("scratch_dir", "tmp")
+RESULTS = config.get("results_dir", "results")
+MERGE_BATCH = config.get("merge_batch_size", 200)
+
+def _sgb_samples(sgb):
+    """Samples that have this SGB above the calling threshold."""
+    return sorted(s for s, sgbs in SAMPLE_SPECIES_CALL.items() if sgb in sgbs)
+
+def batch_input_bcfs(wildcards):
+    """Per-sample BCFs for one batch of samples for a given SGB."""
+    samples = _sgb_samples(wildcards.sgb)
+    chunks = [samples[i:i + MERGE_BATCH] for i in range(0, len(samples), MERGE_BATCH)]
+    return expand(
+        RESULTS + "/calls/{sample}/{sgb}.bcf",
+        sample=chunks[int(wildcards.batch)],
+        sgb=wildcards.sgb,
+    )
+
+def batch_bcfs_for_sgb(wildcards):
+    """All batch-level BCFs for a given SGB (input to final merge)."""
+    n = len(range(0, len(_sgb_samples(wildcards.sgb)), MERGE_BATCH))
+    return expand(SCRATCH + "/merged_batches/{sgb}.b{batch}.bcf", sgb=wildcards.sgb, batch=range(n))
+
+def batch_csis_for_sgb(wildcards):
+    """CSI indexes for all batch-level BCFs — must be listed as inputs so
+    Snakemake does not delete them as temp files before merge_species runs."""
+    n = len(range(0, len(_sgb_samples(wildcards.sgb)), MERGE_BATCH))
+    return expand(SCRATCH + "/merged_batches/{sgb}.b{batch}.bcf.csi", sgb=wildcards.sgb, batch=range(n))
+
+def sgb_beds(wildcards):
+    """Per-sample coverage BEDs for all samples that have a given SGB."""
+    return expand(
+        RESULTS + "/calls/{sample}/{sgb}.bed.gz",
+        sample=_sgb_samples(wildcards.sgb),
+        sgb=wildcards.sgb,
+    )
+
+def sample_sgbs(wildcards):
+    """Species to call for one sample."""
+    return SAMPLE_SPECIES_CALL.get(wildcards.sample, [])
+
+def sample_call_outputs(wildcards):
+    """All final call outputs produced by one sample-level SNP job."""
+    outs = []
+    for sgb in SAMPLE_SPECIES_CALL.get(wildcards.sample, []):
+        outs.extend([
+            f"{RESULTS}/calls/{wildcards.sample}/{sgb}.bcf",
+            f"{RESULTS}/calls/{wildcards.sample}/{sgb}.bcf.csi",
+            f"{RESULTS}/calls/{wildcards.sample}/{sgb}.bed.gz",
+            f"{RESULTS}/calls/{wildcards.sample}/{sgb}.bed.gz.tbi",
+            f"{RESULTS}/stats/{wildcards.sample}/{sgb}.tsv",
+        ])
+    return outs
+
+def sgb_done_files(wildcards):
+    return expand(
+        RESULTS + "/calls_done/{sample}.done",
+        sample=_sgb_samples(wildcards.sgb)
+    )
+
+def batch_bcf_paths(wildcards):
+    samples = _sgb_samples(wildcards.sgb)
+    chunks = [samples[i:i + MERGE_BATCH] for i in range(0, len(samples), MERGE_BATCH)]
+    return [
+        f"{RESULTS}/calls/{sample}/{wildcards.sgb}.bcf"
+        for sample in chunks[int(wildcards.batch)]
+    ]
+
+def all_bcf_paths_for_sgb(wildcards):
+    return [
+        f"{RESULTS}/calls/{sample}/{wildcards.sgb}.bcf"
+        for sample in _sgb_samples(wildcards.sgb)
+    ]
+
+# ── Rules ──────────────────────────────────────────────────────────────────────
+
+rule all:
+    input:
+        expand(
+            RESULTS + "/stats/{sample}.flagstat.txt",
+            sample=list(SAMPLE_SPECIES_CALL.keys())
+        ),
+        expand(
+            RESULTS + "/calls_done/{sample}.done",
+            sample=list(SAMPLE_SPECIES_CALL.keys())
+        )
+
+
+# ── Merge (auxiliary, not default) ─────────────────────────────────────────────
+# Run with: snakemake merge_all
+
+rule merge_all:
+    input:
+        expand(RESULTS + "/merged/{sgb}.bcf.csi", sgb=ALL_SGBS)
+
+
+# ── Per-sample reference construction ──────────────────────────────────────────
+# Contig names (GIBDr1SGB######_N) are already species-tagged in the source
+# FASTAs, so a plain cat is sufficient — no renaming needed.
+
+rule build_sample_ref:
+    input:
+        fnas=species_refs,
+    output:
+        ref=temp(SCRATCH + "/ref/{sample}_ref.fna"),
+    shell:
+        "cat {input.fnas} > {output.ref}"
+
+
+# ── Mapping ────────────────────────────────────────────────────────────────────
+# minimap2 builds its index on-the-fly; no separate index rule needed.
+
+rule minimap2_map:
+    input:
+        ref=SCRATCH + "/ref/{sample}_ref.fna",
+        r1=get_r1,
+        r2=get_r2,
+    output:
+        bam=temp(SCRATCH + "/bam/{sample}.bam"),
+        bai=temp(SCRATCH + "/bam/{sample}.bam.bai"),
+        flagstat=RESULTS + "/stats/{sample}.flagstat.txt",
+    threads: config["threads"]["mapping"]
+    params:
+        rg=r"@RG\tID:{sample}\tSM:{sample}",
+    shell:
+        "minimap2 -ax sr -t {threads} -R '{params.rg}' "
+        "  {input.ref} {input.r1} {input.r2} "
+        "| samtools sort -o {output.bam} "
+        "&& samtools index {output.bam} "
+        "&& samtools flagstat {output.bam} > {output.flagstat}"
+
+
+# ── Per-sample × per-species SNP calling ───────────────────────────────────────
+# Regions for a species are extracted on-the-fly from the BAM index using the
+# SGB prefix (GIBDr1SGB######_[0-9]+), so no separate species BAM is needed.
+# The individual species FASTA (always present, never temp) is used as the
+# mpileup reference — contig names match because we never renamed them.
+
+rule call_snps_sample:
+    wildcard_constraints:
+        sample=_NORMAL_SAMPLE_RE,
+    input:
+        bam=SCRATCH + "/bam/{sample}.bam",
+        bai=SCRATCH + "/bam/{sample}.bam.bai",
+    output:
+        done=RESULTS + "/calls_done/{sample}.done",
+    params:
+        refs_dir=config["references_dir"],
+        mapq=config["min_mapq"],
+        bq=config["min_base_quality"],
+        merge_gap=config["coverage_merge_gap"],
+        depth=config["min_depth"],
+        qual=config["min_qual"],
+        max_depth=config["max_depth"],
+        sgbs=lambda wc: SAMPLE_SPECIES_CALL.get(wc.sample, []),
+        scratch=SCRATCH,
+        results=RESULTS,
+    threads: config["threads"]["calling"]
+    shell:
+        r"""
+        set -euo pipefail
+
+        sample="{wildcards.sample}"
+        mkdir -p "{params.results}/calls/${{sample}}" "{params.results}/stats/${{sample}}" "{params.results}/calls_done"
+
+        for sgb in {params.sgbs}; do
+            ref="{params.refs_dir}/${{sgb}}.fna"
+
+            regions="{params.scratch}/regions/${{sample}}.${{sgb}}.txt"
+            regions_bed="{params.scratch}/regions/${{sample}}.${{sgb}}.bed"
+            ref_link="{params.scratch}/regions/${{sample}}.${{sgb}}.ref.fna"
+            ref_fai="{params.scratch}/regions/${{sample}}.${{sgb}}.ref.fna.fai"
+
+            out_bcf="{params.results}/calls/${{sample}}/${{sgb}}.bcf"
+            out_bed="{params.results}/calls/${{sample}}/${{sgb}}.bed.gz"
+            out_stats="{params.results}/stats/${{sample}}/${{sgb}}.tsv"
+
+            mkdir -p "$(dirname "$regions")" "$(dirname "$out_bcf")" "$(dirname "$out_stats")"
+
+            samtools idxstats {input.bam} \
+              | awk '$1 ~ /^'"${{sgb}}"'_/ {{print $1}}' \
+              > "$regions"
+
+            if [[ ! -s "$regions" ]]; then
+                continue
+            fi
+
+            ln -sf "$(realpath "$ref")" "$ref_link"
+            samtools faidx "$ref_link"
+            awk '{{print $1"\t0\t"$2}}' "$ref_fai" > "$regions_bed"
+
+            bcftools mpileup \
+              -f "$ref_link" \
+              -R "$regions" \
+              -q {params.mapq} -Q {params.bq} \
+              -d {params.max_depth} \
+              -a AD \
+              --threads {threads} \
+              {input.bam} \
+            | bcftools call \
+              --ploidy 1 -m -v \
+              --threads {threads} \
+              - \
+            | bcftools norm -f "$ref_link" -m -any \
+            | bcftools filter -e 'DP < {params.depth} || QUAL < {params.qual}' \
+              -O b -o "$out_bcf"
+
+            bcftools index "$out_bcf"
+
+            samtools depth \
+              -Q {params.mapq} -q {params.bq} \
+              -b "$regions_bed" \
+              {input.bam} \
+            | awk -v d={params.depth} '$3 >= d {{print $1"\t"($2-1)"\t"$2}}' \
+            | (bedtools merge -d {params.merge_gap} || true) \
+            | bgzip -c > "$out_bed"
+
+            (tabix -p bed "$out_bed" || touch "${{out_bed}}.tbi")
+
+            (
+                awk 'BEGIN{{len=0;n=0}} {{len+=$3-$2;n++}} END{{printf "%d %d\n",len,n}}' "$regions_bed"
+                samtools idxstats {input.bam} \
+                  | awk '$1 ~ /^'"${{sgb}}"'_/ {{r+=$3}} END{{print r+0}}'
+                samtools depth -Q {params.mapq} -q {params.bq} -b "$regions_bed" {input.bam} \
+                  | awk -v d={params.depth} '{{dsum+=$3; if($3>=d) cov++}} END{{printf "%d %d\n",cov+0,dsum+0}}'
+            ) \
+            | awk -v s="$sample" -v g="$sgb" '
+                NR==1{{gl=$1;nc=$2}}
+                NR==2{{mr=$1}}
+                NR==3{{cov=$1;dsum=$2}}
+                END{{
+                    printf "sample\tsgb\tgenome_length_bp\tnum_contigs\tmapped_reads\tcovered_bases\tpct_covered\tmean_depth\n";
+                    printf "%s\t%s\t%d\t%d\t%d\t%d\t%.2f\t%.2f\n",
+                           s, g, gl, nc, mr, cov,
+                           (gl>0?cov/gl*100:0),
+                           (gl>0?dsum/gl:0)
+                }}' \
+            > "$out_stats"
+        done
+
+        touch {output.done}
+        """
+
+
+# ── Per-SGB calling for timed-out samples ─────────────────────────────────────
+# Activated by --config split_samples=ERR123,ERR456 (or a YAML list).
+# Each sample×SGB pair becomes its own SLURM job so the per-SGB runtime limit
+# applies individually.  All outputs are declared explicitly so Snakemake tracks
+# them; collect_split_done then creates the sample-level sentinel.
+
+rule call_snps_sgb:
+    wildcard_constraints:
+        sample=_SPLIT_SAMPLE_RE,
+    input:
+        bam=SCRATCH + "/bam/{sample}.bam",
+        bai=SCRATCH + "/bam/{sample}.bam.bai",
+    output:
+        bcf  = RESULTS + "/calls/{sample}/{sgb}.bcf",
+        csi  = RESULTS + "/calls/{sample}/{sgb}.bcf.csi",
+        bed  = RESULTS + "/calls/{sample}/{sgb}.bed.gz",
+        tbi  = RESULTS + "/calls/{sample}/{sgb}.bed.gz.tbi",
+        stats= RESULTS + "/stats/{sample}/{sgb}.tsv",
+    params:
+        refs_dir =config["references_dir"],
+        mapq     =config["min_mapq"],
+        bq       =config["min_base_quality"],
+        merge_gap=config["coverage_merge_gap"],
+        depth    =config["min_depth"],
+        qual     =config["min_qual"],
+        max_depth=config["max_depth"],
+        scratch  =SCRATCH,
+    threads: config["threads"]["calling"]
+    shell:
+        r"""
+        set -euo pipefail
+
+        sample="{wildcards.sample}"
+        sgb="{wildcards.sgb}"
+        ref="{params.refs_dir}/${{sgb}}.fna"
+
+        regions="{params.scratch}/regions/${{sample}}.${{sgb}}.txt"
+        regions_bed="{params.scratch}/regions/${{sample}}.${{sgb}}.bed"
+        ref_link="{params.scratch}/regions/${{sample}}.${{sgb}}.ref.fna"
+        ref_fai="{params.scratch}/regions/${{sample}}.${{sgb}}.ref.fna.fai"
+
+        mkdir -p "$(dirname "$regions")" "$(dirname "{output.bcf}")" "$(dirname "{output.stats}")"
+
+        samtools idxstats {input.bam} \
+          | awk '$1 ~ /^'"${{sgb}}"'_/ {{print $1}}' \
+          > "$regions"
+
+        ln -sf "$(realpath "$ref")" "$ref_link"
+        samtools faidx "$ref_link"
+        awk '{{print $1"\t0\t"$2}}' "$ref_fai" > "$regions_bed"
+
+        bcftools mpileup \
+          -f "$ref_link" \
+          -R "$regions" \
+          -q {params.mapq} -Q {params.bq} \
+          -d {params.max_depth} \
+          -a AD \
+          --threads {threads} \
+          {input.bam} \
+        | bcftools call \
+          --ploidy 1 -m -v \
+          --threads {threads} \
+          - \
+        | bcftools norm -f "$ref_link" -m -any \
+        | bcftools filter -e 'DP < {params.depth} || QUAL < {params.qual}' \
+          -O b -o {output.bcf}
+
+        bcftools index {output.bcf}
+
+        samtools depth \
+          -Q {params.mapq} -q {params.bq} \
+          -b "$regions_bed" \
+          {input.bam} \
+        | awk -v d={params.depth} '$3 >= d {{print $1"\t"($2-1)"\t"$2}}' \
+        | (bedtools merge -d {params.merge_gap} || true) \
+        | bgzip -c > {output.bed}
+
+        (tabix -p bed {output.bed} || touch {output.tbi})
+
+        (
+            awk 'BEGIN{{len=0;n=0}} {{len+=$3-$2;n++}} END{{printf "%d %d\n",len,n}}' "$regions_bed"
+            samtools idxstats {input.bam} \
+              | awk '$1 ~ /^'"${{sgb}}"'_/ {{r+=$3}} END{{print r+0}}'
+            samtools depth -Q {params.mapq} -q {params.bq} -b "$regions_bed" {input.bam} \
+              | awk -v d={params.depth} '{{dsum+=$3; if($3>=d) cov++}} END{{printf "%d %d\n",cov+0,dsum+0}}'
+        ) \
+        | awk -v s="$sample" -v g="$sgb" '
+            NR==1{{gl=$1;nc=$2}}
+            NR==2{{mr=$1}}
+            NR==3{{cov=$1;dsum=$2}}
+            END{{
+                printf "sample\tsgb\tgenome_length_bp\tnum_contigs\tmapped_reads\tcovered_bases\tpct_covered\tmean_depth\n";
+                printf "%s\t%s\t%d\t%d\t%d\t%d\t%.2f\t%.2f\n",
+                       s, g, gl, nc, mr, cov,
+                       (gl>0?cov/gl*100:0),
+                       (gl>0?dsum/gl:0)
+            }}' \
+        > {output.stats}
+        """
+
+
+def _split_sgb_bcfs(wildcards):
+    return [
+        RESULTS + f"/calls/{wildcards.sample}/{sgb}.bcf"
+        for sgb in SAMPLE_SPECIES_CALL.get(wildcards.sample, [])
+    ]
+
+rule collect_split_done:
+    wildcard_constraints:
+        sample=_SPLIT_SAMPLE_RE,
+    input:
+        _split_sgb_bcfs,
+    output:
+        done=RESULTS + "/calls_done/{sample}.done",
+    shell:
+        "touch {output.done}"
+
+
+# ── Per-species merge across all samples (two-level to scale to 10k samples) ───
+# Level 1: merge MERGE_BATCH samples at a time → batch BCFs (temp)
+# Level 2: merge batch BCFs → final per-species BCF
+# Both levels use -l <fofn> to avoid ARG_MAX and fd-limit issues.
+# bcftools merge requires ≥2 inputs; single-file batches are handled with
+# bcftools view so the output format is consistent.
+
+rule merge_batch:
+    input:
+        done=sgb_done_files,
+    output:
+        bcf=temp(SCRATCH + "/merged_batches/{sgb}.b{batch}.bcf"),
+        csi=temp(SCRATCH + "/merged_batches/{sgb}.b{batch}.bcf.csi"),
+    params:
+        bcfs=batch_bcf_paths,
+    wildcard_constraints:
+        batch=r"\d+",
+    threads: config["threads"]["merging"]
+    shell:
+        r"""
+        printf '%s\n' {params.bcfs} > {output.bcf}.fofn
+        if [ $(wc -l < {output.bcf}.fofn) -eq 1 ]; then
+            bcftools view -O b -o {output.bcf} $(cat {output.bcf}.fofn)
+        else
+            bcftools merge --missing-to-ref --threads {threads} \
+              -O b -o {output.bcf} -l {output.bcf}.fofn
+        fi
+        rm {output.bcf}.fofn
+        bcftools index {output.bcf}
+        """
+
+
+rule merge_species:
+    input:
+        batches=batch_bcfs_for_sgb,
+        csis=batch_csis_for_sgb,
+        beds=sgb_beds,
+    output:
+        bcf=RESULTS + "/merged/{sgb}.bcf",
+        csi=RESULTS + "/merged/{sgb}.bcf.csi",
+    threads: config["threads"]["merging"]
+    params:
+        maf=config["min_maf"],
+        mac=config["min_mac"],
+        miss=config["max_missing"],
+        min_samples=config["min_samples"],
+        script="workflow/scripts/apply_coverage_mask.py",
+        beds_arg=lambda wc, input: " ".join(
+            f"{s}:{b}"
+            for s, b in zip(_sgb_samples(wc.sgb), input.beds)
+        ),
+    shell:
+        "printf '%s\\n' {input.batches} > {output.bcf}.fofn "
+        "&& if [ $(wc -l < {output.bcf}.fofn) -eq 1 ]; then "
+        "     bcftools view -O u $(cat {output.bcf}.fofn); "
+        "   else "
+        "     bcftools merge --missing-to-ref --threads {threads} "
+        "       -O u -l {output.bcf}.fofn; "
+        "   fi "
+        "| python {params.script} --beds {params.beds_arg} "
+        "| bcftools filter "
+        "  -e 'MAF < {params.maf} || MAC < {params.mac} "
+        "      || F_MISSING > {params.miss} "
+        "      || N_SAMPLES - N_MISSING < {params.min_samples}' "
+        "  -O b -o {output.bcf} "
+        "&& rm {output.bcf}.fofn "
+        "&& bcftools index {output.bcf}"
+
+
+# ── Aggregate statistics (auxiliary, not default) ─────────────────────────────
+# Run with: snakemake aggregate_stats
+
+def _all_flagstats(wildcards):
+    return expand(RESULTS + "/stats/{sample}.flagstat.txt",
+                  sample=list(SAMPLE_SPECIES_CALL.keys()))
+
+def _all_coverage_tsvs(wildcards):
+    return [
+        f"{RESULTS}/stats/{sample}/{sgb}.tsv"
+        for sample, sgbs in SAMPLE_SPECIES_CALL.items()
+        for sgb in sgbs
+    ]
+
+rule aggregate_stats:
+    input:
+        RESULTS + "/stats/mapping_rates.tsv",
+        RESULTS + "/stats/coverage.tsv",
+
+
+rule collect_flagstats:
+    input:
+        flagstats=_all_flagstats,
+    output:
+        tsv=RESULTS + "/stats/mapping_rates.tsv",
+    params:
+        samples=list(SAMPLE_SPECIES_CALL.keys()),
+    run:
+        import re
+        rows = []
+        for sample, path in zip(params.samples, input.flagstats):
+            with open(path) as f:
+                text = f.read()
+            total = int(re.search(r"(\d+) \+ \d+ in total", text).group(1))
+            mapped = int(re.search(r"(\d+) \+ \d+ mapped", text).group(1))
+            paired = int(re.search(r"(\d+) \+ \d+ properly paired", text).group(1))
+            rate = mapped / total * 100 if total > 0 else 0.0
+            rows.append(f"{sample}\t{total}\t{mapped}\t{rate:.2f}\t{paired}")
+        with open(output.tsv, "w") as out:
+            out.write("sample\ttotal_reads\tmapped_reads\tmapped_pct\tproperly_paired\n")
+            out.write("\n".join(rows) + "\n")
+
+
+rule collect_coverage:
+    input:
+        tsvs=_all_coverage_tsvs,
+    output:
+        tsv=RESULTS + "/stats/coverage.tsv",
+    run:
+        first = True
+        with open(output.tsv, "w") as out:
+            for path in input.tsvs:
+                with open(path) as f:
+                    header = f.readline()
+                    if first:
+                        out.write(header)
+                        first = False
+                    for line in f:
+                        out.write(line)
